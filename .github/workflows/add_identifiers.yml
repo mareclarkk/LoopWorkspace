@@ -3,10 +3,6 @@ run-name: Add Identifiers (${{ github.ref_name }})
 on:
   workflow_dispatch:
 
-# The built-in GitHub token only needs to read the repo. Everything else uses GH_PAT.
-permissions:
-  contents: read
-
 env:
   FASTLANE_SKIP_UPDATE_CHECK: true
 
@@ -15,47 +11,35 @@ jobs:
     name: Validate
     uses: ./.github/workflows/validate_secrets.yml
     secrets: inherit
-
+  
   identifiers:
     name: Add Identifiers
     needs: validate
     runs-on: xcode-27
-    timeout-minutes: 20
     steps:
       # Checks-out the repo
       - name: Checkout Repo
         uses: actions/checkout@v5
+      
+      # Patch Fastlane Match to not print tables
+      - name: Patch Match Tables
+        run: |
+          TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
+          if [ -f "$TABLE_PRINTER_PATH" ]; then
+            sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
+          else
+            echo "table_printer.rb not found"
+            exit 1
+          fi
 
       # Install project dependencies
       - name: Install Project Dependencies
         run: bundle install
 
-      # Patch Fastlane Match to not print tables.
-      # This must come after "bundle install", so that it patches the fastlane version
-      # that "bundle exec" runs and not the one preinstalled on the runner.
-      - name: Patch Match Tables
-        run: |
-          TABLE_PRINTER_PATH="$(bundle show fastlane)/match/lib/match/table_printer.rb"
-          if [ -f "$TABLE_PRINTER_PATH" ]; then
-            sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
-          else
-            echo "::error::table_printer.rb not found at $TABLE_PRINTER_PATH"
-            exit 1
-          fi
-
-      # Sync the GitHub runner clock with a time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
-      # If one server does not answer, try the next one. If none answers, warn and carry on.
+      # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
       - name: Sync clock
-        run: |
-          for server in time.windows.com time.apple.com; do
-            if sudo sntp -sS "$server"; then
-              echo "Clock synced with $server."
-              exit 0
-            fi
-            echo "Could not sync the clock with $server."
-          done
-          echo "::warning::Could not sync the runner clock. If the next step fails with an authentication error, run this action again."
-
+        run: sudo sntp -sS time.windows.com
+      
       # Create or update identifiers for app
       - name: Fastlane Provision
         run: bundle exec fastlane identifiers
@@ -68,25 +52,18 @@ jobs:
           FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
 
   # Tells the user when GitHub had no runner for a job.
-  # GitHub reports such a job as "abandoned", a result that its docs do not list.
   missing_runner:
     name: Explain a missing runner
     needs: [validate, identifiers]
     if: always() && (contains(needs.*.result, 'abandoned') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
-    permissions:
-      contents: read # check out the explanation action
-      actions: read # list the jobs in this run
-      checks: read # read the message GitHub left on each job
     steps:
       - name: Checkout the explanation action
         uses: actions/checkout@v5
         with:
           sparse-checkout: .github/actions
 
-      # Uses the built-in token, so this still works when GH_PAT is missing or expired.
       - name: Explain a missing runner
         uses: ./.github/actions/explain-missing-runner
         with:
-          token: ${{ github.token }}
+          token: ${{ secrets.GH_PAT }}
