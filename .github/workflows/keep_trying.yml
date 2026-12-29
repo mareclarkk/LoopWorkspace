@@ -1,0 +1,124 @@
+name: 5. Keep Trying
+run-name: Keep trying ${{ inputs.action }}
+
+# Starts one of the numbered actions, and starts its Mac job again each time
+# GitHub had no Mac free. Stops on success, or on any other kind of failure.
+# This job only waits and re-runs, so it uses a Linux runner, not a Mac.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Which action to keep trying
+        required: true
+        type: choice
+        options:
+          - 1. Validate Secrets
+          - 2. Add Identifiers
+          - 3. Create Certificates
+          - 4. Build Loop
+
+permissions: {}
+
+concurrency:
+  group: keep-trying
+
+jobs:
+  keep_trying:
+    name: Keep trying
+    runs-on: ubuntu-26.04
+    timeout-minutes: 355 # GitHub ends any hosted job at 6 hours
+    permissions:
+      actions: write # start and re-run the action
+      checks: read # read why a job was cancelled
+    steps:
+      - name: Start the action and retry while no Mac is free
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+          ACTION: ${{ inputs.action }}
+          MAX_ATTEMPTS: "20"
+          POLL_SECONDS: "60"
+        run: |
+          set -euo pipefail
+
+          case "$ACTION" in
+            1.*) file=validate_secrets.yml ;;
+            2.*) file=add_identifiers.yml ;;
+            3.*) file=create_certs.yml ;;
+            4.*) file=build_loop.yml ;;
+            *) echo "::error::Unknown action: $ACTION"; exit 1 ;;
+          esac
+
+          say() { echo "$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          # Start the action, then find the run that this created.
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh api -X POST "repos/$REPO/actions/workflows/$file/dispatches" -f ref="$REF" > /dev/null
+          run_id=""
+          for _ in $(seq 1 20); do
+            sleep "$((POLL_SECONDS / 6))"
+            run_id=$(gh api "repos/$REPO/actions/workflows/$file/runs?event=workflow_dispatch&branch=$REF&per_page=10" \
+              --jq "[.workflow_runs[] | select(.created_at >= \"$since\")] | last | .id // empty") || run_id=""
+            [ -n "$run_id" ] && break
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::Started $ACTION but could not find its run. Look for it in the Actions tab."
+            exit 1
+          fi
+          say "Watching https://github.com/$REPO/actions/runs/$run_id"
+
+          while true; do
+            # A failed lookup is not an answer. Wait and ask again.
+            state=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '"\(.status) \(.conclusion) \(.run_attempt)"') || state=""
+            read -r status conclusion attempt <<< "${state:-unknown none 0}"
+            if [ "$status" != "completed" ]; then
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+
+            if [ "$conclusion" = "success" ]; then
+              say "$ACTION worked on try $attempt."
+              exit 0
+            fi
+
+            jobs=$(gh api "repos/$REPO/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100" \
+              --jq '.jobs[] | "\(.id)\t\(.conclusion)\t\(.runner_id // 0)\t\(.name)"')
+
+            unserved=""
+            broken=""
+            while IFS=$'\t' read -r id result runner name; do
+              case "$name" in *"Explain a missing runner"*) continue ;; esac
+              if [ "$result" = "failure" ]; then
+                broken="$name"
+              elif [ "$result" = "cancelled" ] && [ "$runner" = "0" ]; then
+                if gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message' | grep "was not acquired by Runner" > /dev/null; then
+                  unserved="$id"
+                fi
+              fi
+            done <<< "$jobs"
+
+            if [ -n "$broken" ]; then
+              echo "::error::\"$broken\" ran and failed, so trying again won't help. Open the run to see why."
+              exit 1
+            fi
+            if [ -z "$unserved" ]; then
+              echo "::error::$ACTION stopped ($conclusion) for a reason other than a missing Mac. Open the run to see why."
+              exit 1
+            fi
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::No Mac was free after $attempt tries. Run Keep Trying again later."
+              exit 1
+            fi
+
+            # Re-runs this job and the ones that depend on it. Jobs that passed are kept.
+            say "Try $attempt: no Mac was free. Trying again."
+            gh api -X POST "repos/$REPO/actions/jobs/$unserved/rerun" > /dev/null
+
+            # Wait until GitHub shows the new attempt, so the old result is not read twice.
+            for _ in $(seq 1 20); do
+              sleep "$((POLL_SECONDS / 6))"
+              now=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.run_attempt') || now=0
+              [ "$now" -gt "$attempt" ] && break
+            done
+          done
